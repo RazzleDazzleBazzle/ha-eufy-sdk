@@ -15,6 +15,7 @@ tests/test_schedule.py) — a caller passes in whatever "now" and raw values it 
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -28,6 +29,24 @@ if TYPE_CHECKING:
 # own doc).
 _END_OF_DAY = (23, 59)
 _MINUTES_PER_DAY = 24 * 60
+
+# armingMode's wire value for the Schedule policy (see eufy-sdk's ArmingMode/
+# ARMING_MODE_WIRE) — used by callers deciding whether there's a timetable to
+# compute against at all before calling resolve_current_mode/next_schedule_boundary.
+MODE_SCHEDULE = 2
+
+
+def _slots(schedule: Any) -> list[Any]:
+    """
+    Return the timetable's own slot list (`schedule["schedules"]`), or `[]`.
+
+    Accepts the real `{account_id, schedules: [...]}` wrapper and, defensively, a
+    bare list too — see `resolve_current_mode`'s own doc for why the wrapper is the
+    shape that actually matters.
+    """
+    if isinstance(schedule, dict):
+        schedule = schedule.get("schedules")
+    return schedule if isinstance(schedule, list) else []
 
 
 def resolve_current_mode(
@@ -62,13 +81,10 @@ def resolve_current_mode(
     one bad slot is far better than a crashed coordinator update over a property this
     SDK doesn't independently wire-confirm.
     """
-    if isinstance(schedule, dict):
-        schedule = schedule.get("schedules")
-    if not isinstance(schedule, list):
-        return None
+    slots = _slots(schedule)
     eufy_week = (now.weekday() + 1) % 7
     minutes_now = now.hour * 60 + now.minute
-    for slot in schedule:
+    for slot in slots:
         if not isinstance(slot, dict):
             continue
         try:
@@ -81,4 +97,53 @@ def resolve_current_mode(
         end = _MINUTES_PER_DAY if (end_h, end_m) == _END_OF_DAY else end_h * 60 + end_m
         if week == eufy_week and start <= minutes_now < end:
             return label_by_raw.get(str(mode_id))
+    return None
+
+
+def next_schedule_boundary(schedule: Any, now: datetime) -> datetime | None:
+    """
+    Return the next moment after `now` where a slot in `schedule` starts or ends.
+
+    That's the next instant the mode `resolve_current_mode` returns CAN change
+    without any push ever arriving — Eufy's own MODE_SWITCH push isn't reliably
+    sent at a schedule boundary (see this project's own history: a Home->Night
+    transition fixed in 0.3.10/0.3.11 never produced one). A caller uses this to
+    schedule a local HA wake-up instead of waiting out the next poll interval,
+    with no extra cloud traffic at all — the schedule data is already on hand from
+    the last regular poll.
+
+    Searches up to a week ahead (one full cycle of every `week` value a slot can
+    name); returns None once nothing turns up, same as `resolve_current_mode`
+    does for a timetable with no usable slots at all (an empty/malformed one, or
+    the "geo" policy, which has none).
+    """
+    slots = _slots(schedule)
+    if not slots:
+        return None
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for offset in range(8):
+        day = day_start + timedelta(days=offset)
+        eufy_week = (day.weekday() + 1) % 7
+        marks: set[int] = set()
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            try:
+                week = int(slot["week"])
+                start = int(slot["start_h"]) * 60 + int(slot["start_m"])
+                end_h, end_m = int(slot["end_h"]), int(slot["end_m"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if week != eufy_week:
+                continue
+            marks.add(start)
+            marks.add(
+                _MINUTES_PER_DAY
+                if (end_h, end_m) == _END_OF_DAY
+                else end_h * 60 + end_m
+            )
+        for minute in sorted(marks):
+            moment = day + timedelta(minutes=minute)
+            if moment > now:
+                return moment
     return None

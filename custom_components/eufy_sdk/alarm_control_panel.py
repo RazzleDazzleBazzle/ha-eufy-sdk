@@ -50,7 +50,7 @@ from homeassistant.components.alarm_control_panel import (
 )
 from homeassistant.util import dt as dt_util
 
-from .entity import EufySdkPropertyEntity, has_capability
+from .entity import EufySdkPropertyEntity, ScheduleBoundaryMixin, has_capability
 from .schedule import resolve_current_mode
 
 if TYPE_CHECKING:
@@ -104,8 +104,17 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class EufySdkAlarmControlPanel(EufySdkPropertyEntity, AlarmControlPanelEntity):
-    """A station's guard mode as a HA alarm control panel."""
+class EufySdkAlarmControlPanel(
+    ScheduleBoundaryMixin, EufySdkPropertyEntity, AlarmControlPanelEntity
+):
+    """
+    A station's guard mode as a HA alarm control panel.
+
+    On Schedule, `ScheduleBoundaryMixin` re-renders this entity at each slot
+    boundary (see that class's own doc and `schedule.py`'s) instead of waiting out
+    the next poll, so the panel/HomeKit tile turns over close to on time instead
+    of up to a full `poll_interval_minutes` late.
+    """
 
     _attr_name = None  # the panel IS the device (the station)
     _attr_supported_features = (

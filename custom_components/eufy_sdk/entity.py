@@ -5,13 +5,15 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import callback
+from homeassistant.core import CALLBACK_TYPE, callback
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import ATTRIBUTION, DOMAIN
 from .coordinator import EufySdkDataUpdateCoordinator
+from .schedule import MODE_SCHEDULE, next_schedule_boundary
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -166,3 +168,69 @@ class EufySdkPropertyEntity(EufySdkDeviceEntity):
             self._post_write_unsub = None
         self._assumed_value = None
         await super().async_will_remove_from_hass()
+
+
+class ScheduleBoundaryMixin:
+    """
+    Re-write an entity's state at each slot boundary of its station's timetable.
+
+    While a station is on the Schedule policy, the mode it's enforcing depends on
+    the clock, not on anything that arrives over the wire — see `schedule.py`'s own
+    doc for why Eufy's MODE_SWITCH push can't be relied on to announce a slot
+    turning over. Left alone, an entity reading that resolution would only ever
+    re-check it on the next regular poll, up to a full `poll_interval_minutes`
+    late. This schedules one local HA wake-up for the exact next boundary instead
+    (`next_schedule_boundary`, computed from data already on hand — no extra cloud
+    traffic), re-arming itself after each wake and whenever a fresh poll lands.
+
+    Mix into a `EufySdkDeviceEntity` whose station has the `arming` capability,
+    ahead of it in the MRO (`class Foo(ScheduleBoundaryMixin, EufySdkDeviceEntity,
+    ...)`) so this class's lifecycle hooks run and still call onward to the
+    entity's own.
+    """
+
+    _boundary_unsub: CALLBACK_TYPE | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Start following the timetable's slot boundaries."""
+        await super().async_added_to_hass()
+        self._arm_boundary()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop the pending boundary timer."""
+        self._cancel_boundary()
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Re-arm the boundary timer against the fresh state, then write."""
+        self._arm_boundary()
+        super()._handle_coordinator_update()
+
+    def _cancel_boundary(self) -> None:
+        if self._boundary_unsub is not None:
+            self._boundary_unsub()
+            self._boundary_unsub = None
+
+    @callback
+    def _arm_boundary(self) -> None:
+        """Wake at the next slot start or end while the station is on Schedule."""
+        self._cancel_boundary()
+        state = self.device.get("state", {})
+        if state.get("armingMode") not in (MODE_SCHEDULE, str(MODE_SCHEDULE)):
+            return
+        # "schedule", not the raw param-dictionary name "jsonSchedule" — this is
+        # eufy-sdk's own `arming.schedule` capability member (see schedule.py's own
+        # doc), which `alarm_state` below reads under this same name.
+        at = next_schedule_boundary(state.get("schedule"), dt_util.now())
+        if at is not None:
+            self._boundary_unsub = async_track_point_in_time(
+                self.hass, self._on_boundary, at
+            )
+
+    @callback
+    def _on_boundary(self, _now: Any) -> None:
+        """Write the state the new slot brings, then wait for the next boundary."""
+        self._boundary_unsub = None
+        self.async_write_ha_state()
+        self._arm_boundary()

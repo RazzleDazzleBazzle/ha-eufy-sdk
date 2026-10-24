@@ -1,5 +1,5 @@
 """
-Unit tests for schedule.py's pure resolve_current_mode().
+Unit tests for schedule.py's pure resolve_current_mode()/next_schedule_boundary().
 
 Loaded by file path, not by package import — `custom_components.eufy_sdk`'s own
 `__init__.py` pulls in Home Assistant, which schedule.py deliberately does not need and
@@ -23,6 +23,7 @@ _spec = importlib.util.spec_from_file_location("eufy_sdk_schedule", _MODULE_PATH
 _schedule = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_schedule)
 resolve_current_mode = _schedule.resolve_current_mode
+next_schedule_boundary = _schedule.next_schedule_boundary
 
 # {raw_wire_value_as_string: label} — the same shape alarm_control_panel.py's own
 # `_label_by_raw` builds from an armingMode PropertySpec's `enumValues`.
@@ -171,3 +172,102 @@ def test_first_matching_slot_wins_on_an_overlapping_timetable() -> None:
         {"week": 4, "start_h": 9, "start_m": 0, "end_h": 17, "end_m": 0, "mode_id": 3},
     ]
     assert resolve_current_mode(overlapping, _dt(2026, 10, 1, 12, 0), LABELS) == "home"
+
+
+# A full-week timetable (night 00:00-06:00, home 06:00-21:00, night 21:00-24:00, every
+# day) — the shape next_schedule_boundary's own "search ahead" logic actually needs to
+# be exercised against, since THURSDAY_SCHEDULE alone (one day only) can't tell a
+# same-day boundary apart from one found by searching into a later day.
+FULL_WEEK_SCHEDULE = [
+    slot
+    for week in range(7)
+    for slot in (
+        {
+            "week": week,
+            "start_h": 0,
+            "start_m": 0,
+            "end_h": 6,
+            "end_m": 0,
+            "mode_id": 3,
+        },
+        {
+            "week": week,
+            "start_h": 6,
+            "start_m": 0,
+            "end_h": 21,
+            "end_m": 0,
+            "mode_id": 1,
+        },
+        {
+            "week": week,
+            "start_h": 21,
+            "start_m": 0,
+            "end_h": 23,
+            "end_m": 59,
+            "mode_id": 3,
+        },
+    )
+]
+
+
+def test_next_boundary_is_later_the_same_day() -> None:
+    """2026-10-25 is a Sunday; from 18:56 the next boundary is 21:00 the same day."""
+    assert next_schedule_boundary(
+        FULL_WEEK_SCHEDULE, _dt(2026, 10, 25, 18, 56)
+    ) == datetime(2026, 10, 25, 21, 0)  # noqa: DTZ001
+
+
+def test_next_boundary_at_the_exact_start_minute_is_the_one_after_it() -> None:
+    """Sitting exactly ON a boundary looks forward, not back at the same instant."""
+    assert next_schedule_boundary(
+        FULL_WEEK_SCHEDULE, _dt(2026, 10, 25, 21, 0)
+    ) == datetime(2026, 10, 26, 0, 0)  # noqa: DTZ001
+
+
+def test_next_boundary_crosses_midnight_into_the_next_day() -> None:
+    """The last minute of one day's last slot rolls into the next day's own slots."""
+    assert next_schedule_boundary(
+        FULL_WEEK_SCHEDULE, _dt(2026, 10, 25, 23, 59)
+    ) == datetime(2026, 10, 26, 0, 0)  # noqa: DTZ001
+
+
+def test_next_boundary_skips_ahead_past_days_with_no_slots_at_all() -> None:
+    """A Thursday-only timetable finds next Thursday's boundary from a Friday."""
+    # 2026-10-01 is a Thursday; 2026-10-02 is the following Friday.
+    assert next_schedule_boundary(
+        THURSDAY_SCHEDULE, _dt(2026, 10, 2, 12, 0)
+    ) == datetime(2026, 10, 8, 7, 0)  # noqa: DTZ001
+
+
+def test_next_boundary_unwraps_the_real_account_id_schedules_wrapper() -> None:
+    """Same {account_id, schedules} wrapper resolve_current_mode handles."""
+    wrapped = {"account_id": "abc123", "schedules": FULL_WEEK_SCHEDULE}
+    assert next_schedule_boundary(wrapped, _dt(2026, 10, 25, 18, 56)) == _dt(
+        2026, 10, 25, 21, 0
+    )
+
+
+def test_next_boundary_resolves_to_none_for_an_empty_or_malformed_timetable() -> None:
+    """No slots to find a boundary in — None, not a guess or a crash."""
+    assert next_schedule_boundary(None, _dt(2026, 10, 1, 12, 0)) is None
+    assert next_schedule_boundary([], _dt(2026, 10, 1, 12, 0)) is None
+    assert next_schedule_boundary({"account_id": "x"}, _dt(2026, 10, 1, 12, 0)) is None
+
+
+def test_next_boundary_skips_malformed_slots_not_raised() -> None:
+    """One bad slot must not stop a later good slot's boundary from being found."""
+    schedule = [
+        "not-a-dict",
+        {
+            "week": 4,
+            "start_h": "oops",
+            "start_m": 0,
+            "end_h": 23,
+            "end_m": 59,
+            "mode_id": 1,
+        },
+        {"week": 4, "start_h": 9, "start_m": 0, "end_h": 17, "end_m": 0, "mode_id": 1},
+    ]
+    assert next_schedule_boundary(schedule, _dt(2026, 10, 1, 6, 0)) == _dt(
+        2026, 10, 1, 9, 0
+    )
