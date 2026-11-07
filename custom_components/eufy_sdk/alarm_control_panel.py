@@ -144,7 +144,12 @@ class EufySdkAlarmControlPanel(
         v = self.prop_value
         if v is None:
             return None
-        label = self._label_by_raw.get(str(v))
+        # A poll reports the wire integer, but write() holds the label it sent until the
+        # post-write reconcile, so accept both. Missing the label fell through to the
+        # timetable below, showing the current slot instead of the mode just written:
+        # Off -> Away flashed armed_home, which fired the Resume Schedule automation and
+        # cancelled the Away (confirmed live 2026-11-07).
+        label = self._label_by_raw.get(str(v), str(v))
         state = _STATE_BY_LABEL.get(label)
         if state is not None:
             return state
