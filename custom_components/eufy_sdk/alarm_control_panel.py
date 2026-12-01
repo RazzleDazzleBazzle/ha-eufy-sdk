@@ -127,6 +127,16 @@ class EufySdkAlarmControlPanel(
     # own code requirements.
     _attr_code_arm_required = False
 
+    # armingMode changes lag the base 20s reconcile more than other writable
+    # properties do: confirmed live 2026-12-01, three disarms sent ~20-40s apart each
+    # got caught by the reconcile before the station had actually applied the write,
+    # so it re-read back the still-active Schedule policy, resolved to the current
+    # slot (Home), and fired Eufy_Home_Automation's Resume Schedule — undoing a real
+    # disarm, not a display glitch. A fourth disarm sent on its own (no write stacked
+    # on top within the window) settled cleanly. Giving this one entity more room
+    # before trusting the re-poll avoids racing the write.
+    _post_write_refresh_secs = 45
+
     def __init__(
         self,
         coordinator: EufySdkDataUpdateCoordinator,

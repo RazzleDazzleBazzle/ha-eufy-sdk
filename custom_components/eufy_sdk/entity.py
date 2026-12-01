@@ -112,6 +112,11 @@ def classify(spec: dict[str, Any]) -> str | None:
 class EufySdkPropertyEntity(EufySdkDeviceEntity):
     """An entity bound to one property, reading its live value from the `state` map."""
 
+    # How long to hold the optimistic value before trusting a re-poll. Override on a
+    # subclass whose writes are known to lag the default further (see
+    # alarm_control_panel.py's EufySdkAlarmControlPanel).
+    _post_write_refresh_secs: int = POST_WRITE_REFRESH_SECS
+
     def __init__(
         self,
         coordinator: EufySdkDataUpdateCoordinator,
@@ -146,7 +151,7 @@ class EufySdkPropertyEntity(EufySdkDeviceEntity):
         if self._post_write_unsub is not None:
             self._post_write_unsub()
         self._post_write_unsub = async_call_later(
-            self.hass, POST_WRITE_REFRESH_SECS, self._post_write_refresh
+            self.hass, self._post_write_refresh_secs, self._post_write_refresh
         )
 
     @callback

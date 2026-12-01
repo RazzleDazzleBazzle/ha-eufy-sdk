@@ -136,3 +136,8 @@ def test_label_held_after_a_write_is_not_replaced_by_the_timetable(
 def test_schedule_policy_still_resolves_through_the_timetable(value: object) -> None:
     """The Schedule policy, in any form, still shows the current slot's mode."""
     assert _alarm_state(value) is _State.ARMED_HOME
+
+
+def test_post_write_refresh_is_lengthened_for_the_alarm_panel() -> None:
+    """armingMode writes lag the base 20s reconcile; see entity.py's default."""
+    assert _panel.EufySdkAlarmControlPanel._post_write_refresh_secs == 45
