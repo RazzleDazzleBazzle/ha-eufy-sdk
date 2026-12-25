@@ -9,12 +9,18 @@ unsolicited `{event}` messages go to `on_event`. See the bridge's `docs/ws-proto
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+# The bridge waits up to 30 s for a station to accept a write, and still completes it
+# after we stop listening. Outwait it, or a slow write that worked reports as failed.
+WRITE_TIMEOUT_SECS = 45
 
 
 class EufySdkApiClientError(Exception):
@@ -63,6 +69,18 @@ class EufySdkApiClient:
         """Whether the WebSocket is open."""
         return self._ws is not None and not self._ws.closed
 
+    async def reset_connection(self) -> None:
+        """
+        Drop a wedged socket so the receive loop reconnects on a fresh one.
+
+        A request that times out doesn't close the WebSocket: `connected` stays True
+        and the next attempt hangs on the same dead socket. Unlike `close()`, this
+        leaves the reconnect supervisor running.
+        """
+        if self._ws is not None:
+            with contextlib.suppress(Exception):  # best-effort teardown
+                await self._ws.close()
+
     async def connect(self) -> None:
         """Open the WebSocket + receive loop (serialized against reconnect)."""
         self._closing = False
@@ -98,10 +116,11 @@ class EufySdkApiClient:
 
     async def _receive_loop(self) -> None:
         """Read frames: resolve pending requests by id, dispatch events."""
-        if self._ws is None:
+        ws = self._ws
+        if ws is None:
             return
         try:
-            async for msg in self._ws:
+            async for msg in ws:
                 if msg.type is not aiohttp.WSMsgType.TEXT:
                     continue
                 data = msg.json()
@@ -115,18 +134,24 @@ class EufySdkApiClient:
         except (aiohttp.ClientError, asyncio.CancelledError):
             pass
         finally:
-            # Clear the socket so `connected` reports the drop, fail in-flight requests,
-            # and (unless deliberately closing) reconnect so events resume promptly, not
-            # only on the next poll.
-            self._ws = None
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(
-                        EufySdkApiClientCommunicationError("connection lost")
-                    )
-            self._pending.clear()
-            if not self._closing:
-                self._schedule_reconnect()
+            # A poll can open a new socket while a wedged one is still closing (see
+            # `reset_connection`); the old loop must not then tear the new one down.
+            if self._ws is ws or self._ws is None:
+                self._connection_lost()
+
+    def _connection_lost(self) -> None:
+        """
+        Report the drop, fail in-flight requests and (unless closing) reconnect.
+
+        Reconnecting here makes events resume promptly, not only on the next poll.
+        """
+        self._ws = None
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(EufySdkApiClientCommunicationError("connection lost"))
+        self._pending.clear()
+        if not self._closing:
+            self._schedule_reconnect()
 
     def _schedule_reconnect(self) -> None:
         """Start the reconnect supervisor if it isn't already running."""
@@ -245,12 +270,20 @@ class EufySdkApiClient:
         e.g. smart_light `setColor({red,green,blue})` / `setEffect(id)` — controls that
         `set_property` can't reach because they take structured arguments.
         """
-        reply = await self.rpc("device.action", sn=sn, action=action, args=list(args))
+        reply = await self.rpc(
+            "device.action",
+            timeout=WRITE_TIMEOUT_SECS,
+            sn=sn,
+            action=action,
+            args=list(args),
+        )
         return reply.get("result")
 
     async def set_property(self, sn: str, name: str, value: Any) -> None:
         """Write a device property."""
-        await self.rpc("device.set", sn=sn, name=name, value=value)
+        await self.rpc(
+            "device.set", timeout=WRITE_TIMEOUT_SECS, sn=sn, name=name, value=value
+        )
 
     async def reboot(self, sn: str) -> None:
         """Reboot a HomeBase (hub-only; it drops offline for a minute or two)."""

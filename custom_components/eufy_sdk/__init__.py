@@ -83,6 +83,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: EufySdkConfigEntry) -> b
             current_mode = evt.get("currentMode")
             if sn and current_mode:
                 coordinator.current_arming_modes[sn] = current_mode
+        if evt.get("event") == "contactState":
+            coordinator.apply_contact_event(evt)
         if evt.get("event") in _IMMEDIATE_REFRESH_EVENTS:
             _refresh_now()
 
